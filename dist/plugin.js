@@ -1,8 +1,8 @@
 // AirPlay → DLNA bridge for HFS MusicBroadcast
 // Bundles AirConnect (MIT, https://github.com/philippe44/AirConnect)
 exports.repo = 'hugo529100/hfs-AirPlayBridge'
-exports.version = 1.8
-exports.description = 'AirPlay to DLNA bridge for HFS MusicBroadcast; optional ICY song metadata'
+exports.version = 2.1
+exports.description = 'AirPlay to DLNA bridge for HFS MusicBroadcast (Windows/Linux/Android); optional ICY song metadata'
 exports.apiRequired = 8.87
 
 exports.config = {
@@ -14,7 +14,7 @@ exports.config = {
     },
     codec: {
         type: 'select',
-        defaultValue: 'mp3:320',
+        defaultValue: 'wav',
         label: 'Audio codec',
         options: {
             'WAV (uncompressed, HiFi)': 'wav',
@@ -22,13 +22,13 @@ exports.config = {
             'MP3 320 kbps': 'mp3:320',
             'MP3 192 kbps': 'mp3:192'
         },
-        helperText: 'Song metadata requires MP3 or AAC. If metadata is enabled and WAV/FLAC is selected, the bridge falls back to MP3 320k.'
+        helperText: 'Default is WAV, the highest-quality (uncompressed PCM) option. Song metadata requires MP3/AAC; enabling metadata forces mp3:320.'
     },
     metadata: {
         type: 'boolean',
-        defaultValue: true,
+        defaultValue: false,
         label: 'Send ICY song metadata to HFS',
-        helperText: 'AirConnect sends StreamTitle in the ICY stream; HFS MusicBroadcast now parses it. Requires MP3/AAC (the bridge forces mp3:320 when needed). Disable to keep WAV/FLAC without metadata.'
+        helperText: 'Off by default so the codec stays WAV/FLAC. AirConnect only sends StreamTitle for MP3/AAC; enabling this forces mp3:320 (lossy).'
     },
     onlyModels: {
         type: 'string',
@@ -69,6 +69,12 @@ exports.config = {
         type: 'boolean',
         defaultValue: false,
         label: 'Debug messages in HFS console (and HFS plugin errors)'
+    },
+    binaryPath: {
+        type: 'string',
+        defaultValue: '',
+        label: 'airupnp binary path (optional)',
+        helperText: 'Optional override. Windows defaults to bin/airupnp-static.exe. Linux/Android defaults to bin/airupnp-<platform>-<arch> (for example bin/airupnp-linux-arm64), then bin/airupnp and /opt/hfs3/bin/airupnp.'
     }
 }
 
@@ -79,7 +85,79 @@ exports.init = api => {
     const { spawn, execFile } = api.require('child_process')
 
     const binDir = path.join(__dirname, 'bin')
-    const exePath = path.join(binDir, 'airupnp-static.exe')
+
+    function binaryArchMatches(file) {
+        try {
+            const fd = fs.openSync(file, 'r')
+            const head = Buffer.alloc(20)
+            fs.readSync(fd, head, 0, head.length, 0)
+            fs.closeSync(fd)
+            const isMZ = head[0] === 0x4d && head[1] === 0x5a
+            const isELF = head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46
+            if (process.platform === 'win32') return isMZ
+            if (isMZ) return false
+            if (!isELF) return true // shell wrapper or unsupported format: let the OS decide
+            const bits = head[4] === 2 ? 64 : 32
+            const machine = head.readUInt16LE(18)
+            const expected = {
+                arm64: 183, aarch64: 183,
+                x64: 62, x86_64: 62,
+                ia32: 3, i386: 3, x86: 3,
+                arm: 40,
+                riscv64: 243,
+                ppc64: 21,
+                s390x: 22,
+                loong64: 258
+            }[process.arch]
+            if (expected && machine !== expected) return false
+            if (bits === 32 && ['arm64', 'aarch64', 'x64', 'x86_64', 'riscv64', 'ppc64', 's390x', 'loong64'].includes(process.arch)) return false
+            return true
+        } catch (e) {
+            return true
+        }
+    }
+
+    // Windows: bin/airupnp-static.exe
+    // Linux/Android: bin/airupnp-<platform>-<arch>, bin/airupnp-<arch>, bin/airupnp,
+    //                then /opt/hfs3/bin/airupnp (Android HFS rootfs)
+    function resolveExe() {
+        const configured = String(api.getConfig('binaryPath') || '').trim()
+        if (configured && fs.existsSync(configured)) return configured
+
+        const candidates = []
+        const platform = process.platform
+        const arch = process.arch
+        if (platform === 'win32') {
+            candidates.push(path.join(binDir, 'airupnp-static.exe'))
+            candidates.push(path.join(binDir, 'airupnp.exe'))
+        } else {
+            const platforms = [platform]
+            if (platform === 'android') platforms.push('linux')
+            const arches = [arch]
+            if (arch === 'x64') arches.push('x86_64')
+            if (arch === 'arm64') arches.push('aarch64')
+            if (arch === 'ia32') arches.push('i386', 'x86')
+            for (const p of platforms)
+                for (const a of arches)
+                    candidates.push(path.join(binDir, 'airupnp-' + p + '-' + a))
+            for (const a of arches)
+                candidates.push(path.join(binDir, 'airupnp-' + a))
+            for (const p of platforms)
+                candidates.push(path.join(binDir, 'airupnp-' + p))
+            candidates.push(path.join(binDir, 'airupnp'))
+            candidates.push('/opt/hfs3/bin/airupnp')
+            candidates.push('/usr/local/bin/airupnp')
+            candidates.push('/usr/bin/airupnp')
+        }
+        for (const c of candidates) {
+            try {
+                if (fs.existsSync(c) && binaryArchMatches(c)) return c
+            } catch (e) {}
+        }
+        return candidates.find(function (c) { try { return fs.existsSync(c) } catch (e) { return false } }) || candidates[0] || ''
+    }
+
+    let exePath = resolveExe()
     const storage = api.storageDir || path.join(__dirname, 'storage')
     const airLog = path.join(storage, 'airconnect.log')
     const pluginLog = path.join(storage, 'plugin.log')
@@ -376,6 +454,10 @@ exports.init = api => {
 
     function taskkill(pid) {
         return new Promise(function (resolve) {
+            if (!isWindows()) {
+                try { process.kill(pid, 'SIGKILL') } catch (e) {}
+                return resolve()
+            }
             try {
                 execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 },
                     function () { resolve() })
@@ -406,17 +488,27 @@ exports.init = api => {
     async function killStale() {
         const pid = stalePid()
         if (pid && pidExists(pid)) {
-            await new Promise(function (resolve) {
-                execFile('tasklist', ['/FI', 'PID eq ' + pid, '/FO', 'CSV', '/NH'], { windowsHide: true, timeout: 5000 },
-                    function (err, stdout) {
-                        if (!err && /airupnp-static/i.test(String(stdout || ''))) {
-                            taskkill(pid).then(resolve)
-                        } else {
-                            resolve()
-                        }
-                    })
-            })
-            log('removed stale airupnp instance pid=' + pid)
+            if (!isWindows()) {
+                // on Linux/Android: only kill it when the command line really is airupnp
+                let cmd = ''
+                try { cmd = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8') } catch (e) {}
+                if (/airupnp/i.test(cmd)) {
+                    try { process.kill(pid, 'SIGKILL') } catch (e) {}
+                    log('removed stale airupnp instance pid=' + pid)
+                }
+            } else {
+                await new Promise(function (resolve) {
+                    execFile('tasklist', ['/FI', 'PID eq ' + pid, '/FO', 'CSV', '/NH'], { windowsHide: true, timeout: 5000 },
+                        function (err, stdout) {
+                            if (!err && /airupnp-static/i.test(String(stdout || ''))) {
+                                taskkill(pid).then(resolve)
+                            } else {
+                                resolve()
+                            }
+                        })
+                })
+                log('removed stale airupnp instance pid=' + pid)
+            }
         }
         try { fs.unlinkSync(pidFile) } catch (e) {}
     }
@@ -468,9 +560,13 @@ exports.init = api => {
         starting = true
         const myGen = generation
         try {
+            exePath = resolveExe()
             if (!fs.existsSync(exePath)) {
-                setFatal('airupnp-static.exe not found: ' + exePath)
+                setFatal('airupnp binary not found: ' + exePath)
                 return
+            }
+            if (!isWindows()) {
+                try { fs.chmodSync(exePath, 0o755) } catch (e) {}
             }
             const bind = chosenBind()
             if (!bind) {
@@ -512,7 +608,7 @@ exports.init = api => {
             try { logOffset = fs.existsSync(airLog) ? fs.statSync(airLog).size : 0 } catch (e) { logOffset = 0 }
 
             const nameFormat = String(api.getConfig('nameFormat') || '%s')
-            let codec = String(api.getConfig('codec') || 'mp3:320')
+            let codec = String(api.getConfig('codec') || 'wav')
             const metadataEnabled = api.getConfig('metadata') !== false
             if (metadataEnabled && !/^(mp3|aac)/i.test(codec)) {
                 codec = 'mp3:320'
@@ -638,7 +734,7 @@ exports.init = api => {
             pid: child ? child.pid : null,
             bind: lastBind,
             interface: lastIface,
-            codec: activeCodec || String(api.getConfig('codec') || 'mp3:320'),
+            codec: activeCodec || String(api.getConfig('codec') || 'wav'),
             metadata: api.getConfig('metadata') !== false,
             modelFilter: String(api.getConfig('onlyModels') || '').trim() || null,
             firewall: firewallState,
@@ -650,6 +746,8 @@ exports.init = api => {
             lastExit: lastExit,
             renderers: renderers,
             airplayDevices: renderers.map(function (r) { return nameFormat.replace(/%s/g, r) }),
+            platform: process.platform,
+            arch: process.arch,
             exe: exePath,
             logFile: airLog,
             logTail: text.length > 8192 ? text.slice(-8192) : text
@@ -672,10 +770,26 @@ exports.init = api => {
         }
     } catch (e) {}
 
+    // One-time migration: old v1.8 default was mp3:320 + metadata=true.
+    // v2.1 defaults to WAV (highest quality) with metadata off.
+    try {
+        const defaultsMarker = path.join(storage, 'defaults-version')
+        let seenDefaults = ''
+        try { seenDefaults = fs.readFileSync(defaultsMarker, 'utf8').trim() } catch (e) {}
+        if (!seenDefaults) {
+            if (api.getConfig('codec') === 'mp3:320' && api.getConfig('metadata') === true) {
+                try { api.setConfig('codec', null) } catch (e) {}
+                try { api.setConfig('metadata', null) } catch (e) {}
+                log('migrated old mp3:320 + metadata defaults to WAV + metadata off')
+            }
+            try { fs.writeFileSync(defaultsMarker, '2.1') } catch (e) {}
+        }
+    } catch (e) {}
+
     // ---- config changes --------------------------------------------------
 
     let firstConfig = true
-    api.subscribeConfig(['bind', 'nameFormat', 'codec', 'metadata', 'onlyModels', 'extraArgs'], function () {
+    api.subscribeConfig(['bind', 'nameFormat', 'codec', 'metadata', 'onlyModels', 'extraArgs', 'binaryPath'], function () {
         if (firstConfig) { firstConfig = false; return }
         restartSoon()
     })
@@ -699,6 +813,11 @@ exports.init = api => {
                 if (!isAdmin(ctx)) {
                     ctx.status = 403
                     ctx.body = { error: 'Admin required' }
+                    return
+                }
+                if (!isWindows()) {
+                    ctx.status = 400
+                    ctx.body = { error: 'fix-adapter is Windows-only. On Linux/Android use binaryPath or an ASCII interface name.' }
                     return
                 }
                 if (ctx.method === 'GET' && ctx.query.confirm !== '1') {
